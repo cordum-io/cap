@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,5 +85,77 @@ func TestTLSNATS(t *testing.T) {
 	}
 	if _, err := os.Stat(s.dir); !os.IsNotExist(err) {
 		t.Fatalf("run directory remains: %v", err)
+	}
+}
+
+func TestNoCordum(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		module bool
+		reject bool
+	}{
+		{"github.com/cordum-io/cordum", true, true},
+		{"github.com/cordum-io/cordum-packs", true, true},
+		{"github.com/cordum/cordum", true, true},
+		{"github.com/cordum/cordum/sdk", true, true},
+		{"github.com/cordum-io/cordum-packs/packs/github", true, true},
+		{"github.com/cordum-io/cap/v2/cordum/agent/v1", true, false},
+		{"github.com/cordum-io/cordumish", true, false},
+		{"cordum-guard", false, true},
+		{"CORDUM.Guard", false, true},
+		{"cap-sdk-python", false, false},
+		{"cap.pb.cordum.agent.v1", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var modules, distributions []string
+			if tc.module {
+				modules = []string{tc.name}
+			} else {
+				distributions = []string{tc.name}
+			}
+			err := noCordum(modules, distributions)
+			if (tc.reject && !errors.Is(err, errCordumDependency)) || (!tc.reject && err != nil) {
+				t.Fatalf("noCordum = %v, reject=%v", err, tc.reject)
+			}
+		})
+	}
+}
+
+func TestGoDependencies(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := checkGoDependencies(ctx, filepath.Join("..", "..")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMissingInterpreter(t *testing.T) {
+	_, err := findPython(context.Background(), filepath.Join(t.TempDir(), "missing-python"))
+	if !errors.Is(err, errMissingInterpreter) {
+		t.Fatalf("findPython = %v", err)
+	}
+}
+
+func TestMissingWheelBeforePython(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "cap_sdk_python-1-py3-none-any.whl"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := installWheels(context.Background(), "never-run-python", "langgraph", dir)
+	if !errors.Is(err, errMissingWheel) {
+		t.Fatalf("installWheels = %v", err)
+	}
+}
+
+func TestBuildFailures(t *testing.T) {
+	_, err := runBuild(context.Background(), errToolchain, t.TempDir(), "go", "not-a-command")
+	if !errors.Is(err, errToolchain) || !strings.Contains(err.Error(), "unknown command") {
+		t.Fatalf("tool failure lost its kind/output: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = runBuild(ctx, errToolchain, t.TempDir(), "go", "version")
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, errToolchain) {
+		t.Fatalf("cancellation lost: %v", err)
 	}
 }

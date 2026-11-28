@@ -135,14 +135,8 @@ func buildFramework(ctx context.Context, root, python, framework, lock, out stri
 		return "", err
 	}
 	wheels := filepath.Join(dir, "wheels")
-	for i, source := range []string{filepath.Join(root, "sdk", "python"), filepath.Join(root, "adapters", framework)} {
-		copyDir := filepath.Join(dir, fmt.Sprintf("source-%d", i))
-		if _, err = runBuild(ctx, errToolchain, dir, python, "-I", "-c", "import shutil,sys; shutil.copytree(sys.argv[1],sys.argv[2],ignore=shutil.ignore_patterns('build','dist','__pycache__','*.egg-info'))", source, copyDir); err != nil {
-			return "", err
-		}
-		if _, err = runBuild(ctx, errToolchain, dir, python, "-I", "-m", "build", "--no-isolation", "--wheel", "--outdir", wheels, copyDir); err != nil {
-			return "", err
-		}
+	if err = buildWheels(ctx, python, root, framework, dir, wheels); err != nil {
+		return "", err
 	}
 	if err = installWheels(ctx, python, framework, wheels); err != nil {
 		return "", err
@@ -151,6 +145,19 @@ func buildFramework(ctx context.Context, root, python, framework, lock, out stri
 		return "", err
 	}
 	return python, nil
+}
+
+func buildWheels(ctx context.Context, python, root, framework, dir, wheels string) error {
+	for i, source := range []string{filepath.Join(root, "sdk", "python"), filepath.Join(root, "adapters", framework)} {
+		copyDir := filepath.Join(dir, fmt.Sprintf("source-%d", i))
+		if _, err := runBuild(ctx, errToolchain, dir, python, "-I", "-c", "import shutil,sys; shutil.copytree(sys.argv[1],sys.argv[2],ignore=shutil.ignore_patterns('build','dist','__pycache__','*.egg-info'))", source, copyDir); err != nil {
+			return err
+		}
+		if _, err := runBuild(ctx, errToolchain, dir, python, "-I", "-m", "build", "--no-isolation", "--wheel", "--outdir", wheels, copyDir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func installWheels(ctx context.Context, python, framework, dir string) error {

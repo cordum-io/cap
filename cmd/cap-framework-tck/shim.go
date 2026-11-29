@@ -278,7 +278,7 @@ func (s *shim) drive(ctx context.Context, capability string, input []byte, cance
 			return o, err
 		}
 		if err := s.publish(referencescheduler.SubjectClientCancel, &agentv1.BusPacket{
-			Payload: &agentv1.BusPacket_JobCancel{JobCancel: &agentv1.JobCancel{JobId: id}}}); err != nil {
+			Payload: &agentv1.BusPacket_JobCancel{JobCancel: &agentv1.JobCancel{JobId: id, RequestedBy: s.cfg.ClientID}}}); err != nil {
 			return o, err
 		}
 	}
@@ -383,7 +383,8 @@ func (w *watch) record(m *nats.Msg) {
 }
 
 // submit stores input, then publishes a client-signed JobRequest for capability,
-// as cmd/cap-reference-submit does. It returns the fresh job id.
+// as cmd/cap-reference-submit does. The request mirrors the packet identity,
+// which cap-sdk-python binds its events to. It returns the fresh job id.
 func (s *shim) submit(ctx context.Context, capability string, input []byte) (string, error) {
 	id := "tck-" + rand.Text()
 	ref, err := s.registry.ExternalizeBytes(ctx, resourcekv.ResolverID, input, "application/json", "job-context",
@@ -392,7 +393,8 @@ func (s *shim) submit(ctx context.Context, capability string, input []byte) (str
 		return "", fmt.Errorf("externalize input: %w", err)
 	}
 	return id, s.publish(referencescheduler.SubjectSubmit, &agentv1.BusPacket{Payload: &agentv1.BusPacket_JobRequest{
-		JobRequest: &agentv1.JobRequest{JobId: id, Topic: s.cfg.Topic, ContextRef: ref, Meta: &agentv1.JobMetadata{Capability: capability}}}})
+		JobRequest: &agentv1.JobRequest{JobId: id, Topic: s.cfg.Topic, ContextRef: ref, Identity: &agentv1.IdentityBinding{TenantId: s.cfg.TenantID},
+			Meta: &agentv1.JobMetadata{Capability: capability}}}})
 }
 
 // publish signs p as the client, with subject as audience, and publishes it.

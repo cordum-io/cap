@@ -151,3 +151,32 @@ func assertBuildTreeStopped(t *testing.T, dir, address string) {
 	}
 	t.Error("descendant still listening after cancellation")
 }
+
+func TestRunBuildStartFailure(t *testing.T) {
+	dir := t.TempDir()
+	_, err := runBuild(context.Background(), errToolchain, dir, filepath.Join(dir, "missing-build-tool"))
+	if !errors.Is(err, errToolchain) || (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, exec.ErrNotFound)) {
+		t.Fatalf("startup failure lost kind/cause: %v", err)
+	}
+}
+
+func TestRunBuildEarlyCancel(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, delay := range []time.Duration{0, time.Millisecond, 10 * time.Millisecond} {
+		t.Run(delay.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("CAP_FRAMEWORK_TCK_TREE_HELPER", dir)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			timer := time.AfterFunc(delay, cancel)
+			defer timer.Stop()
+			_, err := runBuild(ctx, errToolchain, dir, exe, "-test.run=^TestRunBuildTreeHelper$", "--", "child")
+			if !errors.Is(err, errToolchain) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("early cancellation lost kind/context: %v", err)
+			}
+		})
+	}
+}

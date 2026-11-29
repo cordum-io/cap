@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -53,7 +54,10 @@ func runBuild(ctx context.Context, kind error, dir, executable string, args ...s
 	defer cancel()
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.Dir, cmd.WaitDelay = dir, 5*time.Second
-	output, err := cmd.CombinedOutput()
+	var buffer bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &buffer, &buffer
+	err := runBuildCommand(cmd)
+	output := buffer.Bytes()
 	if err != nil {
 		tail := output
 		if len(tail) > 4000 {

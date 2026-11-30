@@ -175,7 +175,7 @@ func (r *Runtime) packet(subject string, raw []byte) {
 		r.publishTerminal(j)
 	}
 	if subject == SubjectClientCancel && err == nil && j.Result.GetDispatch() != nil {
-		cancel := &agentv1.JobCancel{JobId: j.JobID, Dispatch: clone(j.Result.Dispatch)}
+		cancel := &agentv1.JobCancel{JobId: j.JobID, Dispatch: clone(j.Result.Dispatch), RequestedBy: v.Sender()}
 		if err := r.publishSigned(SubjectCancel, r.identityFor(j), func(p *agentv1.BusPacket) { p.Payload = &agentv1.BusPacket_JobCancel{JobCancel: cancel} }); err != nil {
 			r.drop(subject, err)
 		}

@@ -31,6 +31,8 @@ Entries are grouped by SDK release tag. Wire schema changes (protobuf field addi
   issue through an unescaped `</script` at the end of a serialized function body. It is a dev
   dependency of mocha, which stays at `^11` with engines `node >=18` (task-d3ca4d86).
 
+- Bug fix: `cap-reference-submit` mirrors the packet's identity binding into `JobRequest.identity`, so workers that bind their results to the request identity can complete jobs (task-d17f223b).
+
 ## v2.18.0 — 2026-11-15
 
 - **cordum-guard: `cordum_guard.__version__` reports the installed version (bug fix).** It was hard-coded to `0.1.1`, so 2.17.0 reported 0.1.1. It now reads the installed distribution's metadata, and is `0+unknown` when the package is imported from a source tree that was never installed.

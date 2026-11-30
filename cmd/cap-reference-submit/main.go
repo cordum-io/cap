@@ -262,7 +262,8 @@ func (c *client) request(ref *agentv1.ResourceRef) ([]byte, error) {
 		SignatureMetadata: &agentv1.SignatureMetadata{ProfileVersion: capsdk.ProductionProfileVersion, Algorithm: capsdk.ProductionAlgorithm,
 			MessageId: id, Audience: referencescheduler.SubjectSubmit, KeyId: c.signingKeyID, ExpiresAt: timestamppb.New(time.Now().Add(2 * time.Minute))},
 		Payload: &agentv1.BusPacket_JobRequest{JobRequest: &agentv1.JobRequest{JobId: c.jobID, Topic: c.topic, ContextRef: ref,
-			Meta: &agentv1.JobMetadata{Capability: c.capability}}}}
+			Identity: &agentv1.IdentityBinding{TenantId: c.tenantID},
+			Meta:     &agentv1.JobMetadata{Capability: c.capability}}}}
 	return capsdk.SignProductionPacket(p, c.key)
 }
 

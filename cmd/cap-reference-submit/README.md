@@ -16,6 +16,7 @@ The client stores the input in the nats-kv bucket and signs one CAP-PRODUCTION
 `JobRequest` whose `context_ref` names it. It publishes the request on
 `sys.job.submit` and waits on `refsched.job.terminal`, taking the first
 verified terminal for its own job. It then prints one JSON summary on stdout.
+The `JobRequest` identity mirrors its packet's identity binding.
 
 ## Flags
 

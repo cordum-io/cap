@@ -33,6 +33,8 @@ Entries are grouped by SDK release tag. Wire schema changes (protobuf field addi
 
 - Bug fix: `cap-reference-submit` mirrors the packet's identity binding into `JobRequest.identity`, so workers that bind their results to the request identity can complete jobs (task-d17f223b).
 
+- Bug fix: cap-sdk-python admits and fences direct dispatches at receipt, before waiting for a handler slot, so future attempts received while a job is RUNNING are dropped even at `max_parallel=1` (task-970c0e63).
+
 ## v2.18.0 — 2026-11-15
 
 - **cordum-guard: `cordum_guard.__version__` reports the installed version (bug fix).** It was hard-coded to `0.1.1`, so 2.17.0 reported 0.1.1. It now reads the installed distribution's metadata, and is `0+unknown` when the package is imported from a source tree that was never installed.

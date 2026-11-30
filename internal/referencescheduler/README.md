@@ -98,7 +98,8 @@ admitted packet is dropped the same way, at step 4.
 
 - A client cancel on a live job records CANCELLED and publishes it on
   `refsched.job.terminal`. When the job has been dispatched, it also sends one
-  `sys.job.cancel` fenced to the job's most recent dispatch.
+  `sys.job.cancel` fenced to the job's most recent dispatch, with `requested_by`
+  set to the admitted client's authenticated sender id, not its cancel payload.
 - A cancel on a finished job republishes the recorded winner and sends no
   `sys.job.cancel`.
 - A result after the winner is dropped.

@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -53,7 +54,10 @@ func runBuild(ctx context.Context, kind error, dir, executable string, args ...s
 	defer cancel()
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.Dir, cmd.WaitDelay = dir, 5*time.Second
-	output, err := cmd.CombinedOutput()
+	var buffer bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &buffer, &buffer
+	err := runBuildCommand(ctx, cmd)
+	output := buffer.Bytes()
 	if err != nil {
 		tail := output
 		if len(tail) > 4000 {
@@ -62,6 +66,26 @@ func runBuild(ctx context.Context, kind error, dir, executable string, args ...s
 		return nil, fmt.Errorf("%w: %s %v: %w\n%s", kind, executable, args, errors.Join(err, ctx.Err()), tail)
 	}
 	return output, nil
+}
+
+// waitBuildTree waits for a started cmd and keeps its Cancel, which ends the
+// whole process tree, armed until Wait returns. exec stops watching ctx once
+// the direct child is reaped, while a descendant may still hold the pipes.
+func waitBuildTree(ctx context.Context, cmd *exec.Cmd) error {
+	cancelled := make(chan error, 1)
+	stop := context.AfterFunc(ctx, func() { cancelled <- cmd.Cancel() })
+	err := cmd.Wait()
+	if stop() {
+		return err
+	}
+	// Joining the cancel goroutine also keeps it from outliving platform cleanup.
+	if cancelErr := <-cancelled; cancelErr != nil && !errors.Is(cancelErr, os.ErrProcessDone) {
+		err = errors.Join(err, fmt.Errorf("cancel build process tree: %w", cancelErr))
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	return err
 }
 
 func checkGoDependencies(ctx context.Context, root string) error {

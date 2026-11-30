@@ -396,9 +396,14 @@ func TestRuntime_ClientCancel(t *testing.T) {
 	f := rtStart(t)
 	rtHandshake(t, f, "w1")
 	d := rtDispatch(t, f, "job")
-	rtSend(t, f, SubjectClientCancel, rtPacket(t, "c1", "", SubjectClientCancel, "job"))
+	request := rtPacket(t, "c1", "", SubjectClientCancel, "job")
+	request.GetJobCancel().RequestedBy = "spoof"
+	rtSend(t, f, SubjectClientCancel, request)
 	winner := rtReceive(t, f, SubjectTerminal)
 	cancel := rtReceive(t, f, SubjectCancel)
+	if got := cancel.GetJobCancel().RequestedBy; got != "c1" {
+		t.Fatalf("cancel requested_by = %q, want authenticated sender c1", got)
+	}
 	if winner.GetJobResult().Status != agentv1.JobStatus_JOB_STATUS_CANCELLED || cancel.GetJobCancel().JobId != "job" || !proto.Equal(cancel.GetJobCancel().Dispatch, d.GetJobRequest().Dispatch) || !proto.Equal(cancel.Identity, d.Identity) {
 		t.Fatal("cancel fencing or binding")
 	}

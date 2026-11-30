@@ -205,22 +205,32 @@ var schedulerCases = map[string]schedulerCase{
 }
 
 // runCase reports one scenario's outcome from verified traffic only. Cases this
-// shim does not drive report UNSUPPORTED; the injected cases belong to task-4a5bd782.
+// shim does not drive report UNSUPPORTED.
 func (s *shim) runCase(ctx context.Context, id string, params map[string]string) tck.AdapterMessage {
 	c, ok := schedulerCases[id]
-	if !ok {
+	if !ok && !slices.Contains(workerCases, id) {
 		return tck.AdapterMessage{Status: tck.StatusUnsupported, Detail: "not driven by this shim"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, caseTimeout)
 	defer cancel()
-	o, err := s.drive(ctx, c.probe, []byte("{}"), c.cancel)
+	var o *observed
+	var err error
+	var why string
+	if ok {
+		o, err = s.drive(ctx, c.probe, []byte("{}"), c.cancel)
+		if err == nil {
+			why = c.judge(o)
+		}
+	} else {
+		o, why, err = s.driveInjected(ctx, id, params)
+	}
 	switch {
 	case errors.Is(err, errCaseTimeout): // o is set: timeouts only arise after the submit
 		return tck.AdapterMessage{Status: tck.StatusFail, Detail: err.Error(), Evidence: o.evidence()}
 	case err != nil:
 		return tck.AdapterMessage{Status: tck.StatusError, Detail: err.Error()}
-	case c.judge(o) != "":
-		return tck.AdapterMessage{Status: tck.StatusFail, Detail: c.judge(o), Evidence: o.evidence()}
+	case why != "":
+		return tck.AdapterMessage{Status: tck.StatusFail, Detail: why, Evidence: o.evidence()}
 	}
 	return tck.AdapterMessage{Status: tck.StatusPass, Evidence: o.evidence()}
 }

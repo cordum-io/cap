@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -13,7 +14,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func runBuildCommand(cmd *exec.Cmd) (err error) {
+func runBuildCommand(ctx context.Context, cmd *exec.Cmd) (err error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return err
@@ -42,7 +43,7 @@ func runBuildCommand(cmd *exec.Cmd) (err error) {
 		err = errors.Join(err, windows.TerminateJobObject(job, 1), cmd.Process.Kill())
 	}
 	close(ready)
-	return errors.Join(err, cmd.Wait())
+	return errors.Join(err, waitBuildTree(ctx, cmd))
 }
 
 func assignBuildProcess(job windows.Handle, pid uint32) (err error) {

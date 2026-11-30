@@ -454,6 +454,15 @@ match this Agent, and the job id must be at most 256 UTF-8 bytes. Invalid or for
 dispatches are dropped. Admission still authenticates first; the trust mode decides
 who can steer the fence. The digest is SHA-256 of deterministic `JobRequest` bytes.
 
+A direct delivery (`worker.<id>.jobs`) is admitted and fenced at receipt, before
+waiting for a handler slot, so the RUNNING rows below hold at `max_parallel=1`.
+A topic delivery is still admitted when it gets a slot. Direct deliveries are
+admitted in arrival order: nats-py runs one subscription callback at a time, so a
+delivery arriving while an earlier admitted dispatch waits for a slot is admitted
+only once that earlier dispatch gets its slot. This preserves backpressure.
+An admitted dispatch that never runs (dispatcher closed, shutdown cancellation,
+or admissions stopped while waiting) finishes without a result.
+
 | Stored state | Incoming dispatch | Decision |
 | --- | --- | --- |
 | unknown (including evicted) | valid dispatch | RUN |

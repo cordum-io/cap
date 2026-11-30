@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	agentv1 "github.com/cordum-io/cap/v2/cordum/agent/v1"
+	"github.com/cordum-io/cap/v2/internal/referencescheduler"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -38,6 +40,8 @@ func (s *shim) driveInjected(ctx context.Context, id string, params map[string]s
 		why, err = s.duplicates(ctx, w, r, strings.HasPrefix(id, "lifecycle/"), params)
 	case strings.HasPrefix(id, "retries/"):
 		why, err = s.retries(ctx, w, r, params)
+	case strings.HasPrefix(id, "malformed/"):
+		why, err = s.malformed(ctx, w, r, strings.TrimPrefix(id, "malformed/"))
 	default:
 		err = errors.New("injected case not implemented")
 	}
@@ -168,4 +172,79 @@ func judgeRetry(o *observed, active *agentv1.JobResult, attempt uint64, params m
 		return ""
 	}
 	return fmt.Sprintf("attempt %d: %d invocations, %d progress, %d results", attempt, invocations, markers, results)
+}
+
+func (s *shim) malformed(ctx context.Context, w *watch, r *agentv1.JobRequest, mutation string) (string, error) {
+	p := &agentv1.BusPacket{Payload: &agentv1.BusPacket_JobRequest{JobRequest: r}}
+	switch mutation {
+	case "empty-envelope":
+		p.Payload = nil
+	case "oversize-string":
+		r.Dispatch.DispatchId = strings.Repeat("x", 129)
+	case "oversize-map":
+		r.Labels = map[string]string{}
+		for i := 0; i < 1001; i++ {
+			r.Labels[strconv.Itoa(i)] = "x"
+		}
+	case "oversize-repeated":
+		for i := 0; i < 1001; i++ {
+			r.Meta.RiskTags = append(r.Meta.RiskTags, "x")
+		}
+	}
+	subject := referencescheduler.WorkerSubject(s.cfg.WorkerID)
+	raw, err := s.seal(subject, p) // never publish the unmutated valid request
+	if err == nil {
+		raw, err = malformedWire(raw, mutation)
+	}
+	if err == nil {
+		err = s.nc.Publish(subject, raw)
+	}
+	if err != nil {
+		return "", err
+	}
+	barrier, err := s.barrier(ctx, w)
+	if err != nil {
+		return "", err
+	}
+	for id, o := range w.jobs {
+		if id != barrier && (len(o.progress) != 0 || len(o.results) != 0 || o.terminal != nil) {
+			return "verified traffic after malformed delivery", nil
+		}
+	}
+	return "", nil
+}
+
+func malformedWire(raw []byte, mutation string) ([]byte, error) {
+	switch mutation {
+	case "truncated-wire":
+		return raw[:len(raw)/2], nil
+	case "overlong-wire":
+		return append(raw, make([]byte, (1<<20)+1-len(raw))...), nil
+	case "duplicate-oneof":
+		return protowire.AppendBytes(protowire.AppendTag(raw, 16, protowire.BytesType), nil), nil
+	case "non-minimal-encoding", "unsupported-protocol-version", "unknown-payload":
+		for offset := 0; offset < len(raw); {
+			number, kind, size := protowire.ConsumeField(raw[offset:])
+			if size < 0 {
+				return nil, protowire.ParseError(size)
+			}
+			var replacement []byte
+			if number == 4 && mutation == "non-minimal-encoding" {
+				replacement = []byte{0x20, 0x81, 0x00}
+			} else if number == 4 && mutation == "unsupported-protocol-version" {
+				replacement = []byte{0x20, 0x02}
+			} else if number == 10 && mutation == "unknown-payload" {
+				_, _, tagSize := protowire.ConsumeTag(raw[offset:])
+				replacement = append(protowire.AppendTag(nil, 99, kind), raw[offset+tagSize:offset+size]...)
+			}
+			if replacement != nil {
+				out := append(append([]byte(nil), raw[:offset]...), replacement...)
+				return append(out, raw[offset+size:]...), nil
+			}
+			offset += size
+		}
+		return nil, errors.New("mutation field missing")
+	default:
+		return raw, nil // semantic mutations were signed above
+	}
 }

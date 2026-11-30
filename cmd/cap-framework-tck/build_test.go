@@ -10,6 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -19,14 +22,18 @@ func TestRunBuildTreeHelper(t *testing.T) {
 	if dir == "" {
 		return
 	}
-	switch os.Args[len(os.Args)-1] {
-	case "parent":
+	switch role := os.Args[len(os.Args)-1]; role {
+	case "parent", "exiting-parent":
 		exe, err := os.Executable()
 		if err != nil {
 			t.Fatal(err)
 		}
 		cmd := exec.Command(exe, "-test.run=^TestRunBuildTreeHelper$", "--", "child")
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if role == "exiting-parent" {
+			runExitingBuildParent(t, dir, cmd)
+			return
+		}
 		if err := cmd.Run(); err != nil {
 			t.Fatal(err)
 		}
@@ -35,6 +42,20 @@ func TestRunBuildTreeHelper(t *testing.T) {
 	default:
 		t.Fatal("unknown tree helper role")
 	}
+}
+
+// runExitingBuildParent acts like a build wrapper that exits, once told to,
+// while the backend it started still holds the inherited output pipes.
+func runExitingBuildParent(t *testing.T, dir string, child *exec.Cmd) {
+	t.Helper()
+	// Written before the child starts, so it is complete once the child is ready.
+	if err := os.WriteFile(filepath.Join(dir, "parent"), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitBuildTreeFile(t, dir, "exit")
 }
 
 func runBuildTreeChild(t *testing.T, dir string) {
@@ -79,6 +100,33 @@ func runBuildTreeChild(t *testing.T, dir string) {
 }
 
 func TestRunBuildCancelKillsTree(t *testing.T) {
+	dir, cancel, done := startBuildTree(t, "parent")
+	address := waitBuildTreeFile(t, dir, "ready")
+	cancel()
+	assertBuildCancelled(t, done)
+	assertBuildTreeStopped(t, dir, address)
+}
+
+// exec stops watching the context once the direct child is reaped, but a
+// descendant can still hold the output pipes; cancelling must end it too.
+func TestRunBuildCancelAfterParentExit(t *testing.T) {
+	dir, cancel, done := startBuildTree(t, "exiting-parent")
+	address := waitBuildTreeFile(t, dir, "ready")
+	waitBuildParentExited(t, dir)
+	select {
+	case err := <-done:
+		t.Fatalf("runBuild returned while a descendant held its pipes: %v", err)
+	default:
+	}
+	cancel()
+	assertBuildCancelled(t, done)
+	assertBuildTreeStopped(t, dir, address)
+}
+
+// startBuildTree runs the tree helper in role under runBuild and returns its
+// directory, the cancel function and runBuild's result.
+func startBuildTree(t *testing.T, role string) (string, context.CancelFunc, <-chan error) {
+	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("CAP_FRAMEWORK_TCK_TREE_HELPER", dir)
 	exe, err := os.Executable()
@@ -86,10 +134,9 @@ func TestRunBuildCancelKillsTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := runBuild(ctx, errToolchain, dir, exe, "-test.run=^TestRunBuildTreeHelper$", "--", "parent")
+		_, err := runBuild(ctx, errToolchain, dir, exe, "-test.run=^TestRunBuildTreeHelper$", "--", role)
 		done <- err
 	}()
 	// Clean up even on the unfixed runner; never use this stop signal before the assertions.
@@ -99,32 +146,82 @@ func TestRunBuildCancelKillsTree(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	})
-	address := waitBuildTreeReady(t, dir)
-	cancel()
+	t.Cleanup(cancel)
+	return dir, cancel, done
+}
+
+// assertBuildCancelled requires that the cancellation, not the WaitDelay
+// fallback, ended runBuild, and that the error keeps its kind and context.
+func assertBuildCancelled(t *testing.T, done <-chan error) {
+	t.Helper()
 	select {
 	case err := <-done:
-		if !errors.Is(err, errToolchain) || !errors.Is(err, context.Canceled) {
-			t.Fatalf("cancellation lost kind/context: %v", err)
+		if !errors.Is(err, errToolchain) || !errors.Is(err, context.Canceled) || errors.Is(err, exec.ErrWaitDelay) {
+			t.Errorf("cancellation lost kind/context or waited out WaitDelay: %v", err)
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("runBuild did not return after cancellation")
 	}
-	assertBuildTreeStopped(t, dir, address)
 }
 
-func waitBuildTreeReady(t *testing.T, dir string) string {
+func waitBuildTreeFile(t *testing.T, dir, name string) string {
 	t.Helper()
 	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		address, err := os.ReadFile(filepath.Join(dir, "ready"))
+		content, err := os.ReadFile(filepath.Join(dir, name))
 		if err == nil {
-			return string(address)
+			return string(content)
 		}
 		if !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
 	}
-	t.Fatal("descendant did not signal ready")
+	t.Fatalf("tree helper did not write %s", name)
 	return ""
+}
+
+// waitBuildParentExited lets the exiting parent go and waits until it has
+// exited and, on Unix, been reaped by runBuild.
+func waitBuildParentExited(t *testing.T, dir string) {
+	t.Helper()
+	pid, err := strconv.Atoi(waitBuildTreeFile(t, dir, "parent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The parent is alive until it sees the exit file, so pid is still its own.
+	parent, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Release()
+	if err := os.WriteFile(filepath.Join(dir, "exit"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		// Windows can wait on any process handle.
+		if _, err := parent.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		waitBuildParentReaped(t, parent)
+	}
+	// Let runBuild's Wait move on from the exited parent before the caller cancels.
+	time.Sleep(200 * time.Millisecond)
+}
+
+// waitBuildParentReaped polls signal 0, which succeeds until the parent is
+// reaped, zombie included, and then reports ErrProcessDone.
+func waitBuildParentReaped(t *testing.T, parent *os.Process) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		err := parent.Signal(syscall.Signal(0))
+		if errors.Is(err, os.ErrProcessDone) {
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("build parent was not reaped")
 }
 
 func assertBuildTreeStopped(t *testing.T, dir, address string) {

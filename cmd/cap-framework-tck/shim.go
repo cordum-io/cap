@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,7 +41,7 @@ type shimConfig struct {
 	NATSURL, CAFile, CertFile, KeyFile            string
 	TenantID, Topic, KVBucket                     string
 	ClientID, ClientKeyID, ClientKeyFile          string // P-256 private key PEM
-	SchedulerID, SchedulerKeyID, SchedulerKeyFile string // P-256 public key PEM
+	SchedulerID, SchedulerKeyID, SchedulerKeyFile string // P-256 private key PEM
 	WorkerID, WorkerKeyID, WorkerKeyFile          string // P-256 public key PEM
 	Python, Distribution                          string // the framework venv interpreter, cap-adapter-<fw>
 }
@@ -50,7 +51,7 @@ type shim struct {
 	cfg                         shimConfig
 	nc                          *nats.Conn
 	registry                    *capsdk.ResourceRegistry
-	client                      *ecdsa.PrivateKey
+	client, scheduler           *ecdsa.PrivateKey
 	schedulerTrust, workerTrust capsdk.ProductionTrustStore // Audience is set per subject
 }
 
@@ -77,7 +78,7 @@ func runShim(args []string, stdin io.Reader, stdout io.Writer) int {
 	enc, sc := json.NewEncoder(stdout), bufio.NewScanner(stdin)
 	sc.Buffer(make([]byte, 0, 64*1024), tck.MaxLineBytes)
 	if cmd, ok := nextCommand(sc); !ok || cmd.Type != tck.MsgHello || enc.Encode(tck.AdapterMessage{Type: tck.MsgHandshake,
-		ProtocolVersion: tck.ProtocolVersion, Role: tck.RoleWorker, Transport: "nats", Profiles: []string{"core"}, SDK: sdk}) != nil {
+		ProtocolVersion: tck.ProtocolVersion, Role: tck.RoleWorker, Transport: "nats", Profiles: []string{"core", "cap-production"}, SDK: sdk}) != nil {
 		return 1
 	}
 	for {
@@ -86,7 +87,7 @@ func runShim(args []string, stdin io.Reader, stdout io.Writer) int {
 			return 0
 		}
 		if cmd.Type == tck.MsgRun {
-			res := s.runCase(ctx, cmd.Scenario)
+			res := s.runCase(ctx, cmd.Scenario, cmd.Params)
 			if res.Type, res.ID = tck.MsgResult, cmd.ID; enc.Encode(res) != nil {
 				return 1
 			}
@@ -128,12 +129,12 @@ func newShim(ctx context.Context, path string) (_ *shim, err error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &shim{cfg: cfg, client: referencescheduler.ReadPrivateKey(cfg.ClientKeyFile)}
-	scheduler, worker := referencescheduler.ReadPublicKey(cfg.SchedulerKeyFile), referencescheduler.ReadPublicKey(cfg.WorkerKeyFile)
-	if s.client == nil || scheduler == nil || worker == nil {
+	s := &shim{cfg: cfg, client: referencescheduler.ReadPrivateKey(cfg.ClientKeyFile), scheduler: referencescheduler.ReadPrivateKey(cfg.SchedulerKeyFile)}
+	worker := referencescheduler.ReadPublicKey(cfg.WorkerKeyFile)
+	if s.client == nil || s.scheduler == nil || worker == nil {
 		return nil, errors.New("shim config: a key file is not the P-256 PEM it must be")
 	}
-	s.schedulerTrust = capsdk.ProductionTrustStore{Tenant: cfg.TenantID, Sender: cfg.SchedulerID, PublicKeys: map[string]*ecdsa.PublicKey{cfg.SchedulerKeyID: scheduler}}
+	s.schedulerTrust = capsdk.ProductionTrustStore{Tenant: cfg.TenantID, Sender: cfg.SchedulerID, PublicKeys: map[string]*ecdsa.PublicKey{cfg.SchedulerKeyID: &s.scheduler.PublicKey}}
 	s.workerTrust = capsdk.ProductionTrustStore{Tenant: cfg.TenantID, Sender: cfg.WorkerID, PublicKeys: map[string]*ecdsa.PublicKey{cfg.WorkerKeyID: worker}}
 	tc, err := referencescheduler.RuntimeConfig{NATSURL: cfg.NATSURL, TLSCAFile: cfg.CAFile, TLSCertFile: cfg.CertFile,
 		TLSKeyFile: cfg.KeyFile}.ResolveTransport() // never nil: DevPlaintextLoopback stays false
@@ -205,7 +206,7 @@ var schedulerCases = map[string]schedulerCase{
 
 // runCase reports one scenario's outcome from verified traffic only. Cases this
 // shim does not drive report UNSUPPORTED; the injected cases belong to task-4a5bd782.
-func (s *shim) runCase(ctx context.Context, id string) tck.AdapterMessage {
+func (s *shim) runCase(ctx context.Context, id string, params map[string]string) tck.AdapterMessage {
 	c, ok := schedulerCases[id]
 	if !ok {
 		return tck.AdapterMessage{Status: tck.StatusUnsupported, Detail: "not driven by this shim"}
@@ -245,6 +246,7 @@ func (c schedulerCase) judge(o *observed) string {
 // observed is the verified traffic of one job.
 type observed struct {
 	progress []string             // RUNNING progress messages; any other status is "!<status>"
+	attempts []uint64             // each progress marker's dispatch attempt
 	results  []*agentv1.JobResult // worker results
 	terminal *agentv1.JobResult   // the first scheduler terminal
 }
@@ -255,7 +257,7 @@ func (o *observed) evidence() map[string]string {
 		results[i] = r.GetStatus().String()
 	}
 	return map[string]string{"progress": strings.Join(o.progress, ","), "workerResults": strings.Join(results, ","),
-		"terminal": o.terminal.GetStatus().String()}
+		"terminal": o.terminal.GetStatus().String(), "progressAttempts": fmt.Sprint(o.attempts)}
 }
 
 // drive submits capability with input and, when asked, cancels it once progress
@@ -277,7 +279,7 @@ func (s *shim) drive(ctx context.Context, capability string, input []byte, cance
 		if err := w.until(ctx, "progress to cancel", func() bool { return len(o.progress) > 0 || len(o.results) > 0 }); err != nil {
 			return o, err
 		}
-		if err := s.publish(referencescheduler.SubjectClientCancel, &agentv1.BusPacket{
+		if _, err := s.publish(referencescheduler.SubjectClientCancel, &agentv1.BusPacket{
 			Payload: &agentv1.BusPacket_JobCancel{JobCancel: &agentv1.JobCancel{JobId: id, RequestedBy: s.cfg.ClientID}}}); err != nil {
 			return o, err
 		}
@@ -285,19 +287,28 @@ func (s *shim) drive(ctx context.Context, capability string, input []byte, cance
 	if err := w.until(ctx, "the worker result and the terminal", func() bool { return len(o.results) > 0 && o.terminal != nil }); err != nil {
 		return o, err
 	}
+	_, err = s.barrier(ctx, w)
+	return o, err
+}
+
+// barrier requires success, not merely a terminal from a dead or broken adapter.
+func (s *shim) barrier(ctx context.Context, w *watch) (string, error) {
 	barrier, err := s.submit(ctx, "tck-succeed", []byte("{}"))
 	if err != nil {
-		return o, err
+		return barrier, err
 	}
 	if err := w.until(ctx, "the barrier terminal", func() bool { return w.job(barrier).terminal != nil }); err != nil {
-		return o, err
+		return barrier, err
+	}
+	if status := w.job(barrier).terminal.GetStatus(); status != agentv1.JobStatus_JOB_STATUS_SUCCEEDED {
+		return barrier, fmt.Errorf("barrier terminal: %s", status)
 	}
 	quiet, stop := context.WithTimeout(ctx, quietWindow)
 	defer stop()
 	if _ = w.until(quiet, "", func() bool { return false }); ctx.Err() != nil {
-		return o, fmt.Errorf("%w in the quiet window", errCaseTimeout)
+		return barrier, fmt.Errorf("%w in the quiet window", errCaseTimeout)
 	}
-	return o, nil
+	return barrier, nil
 }
 
 // watch records worker progress and results and scheduler terminals by job.
@@ -372,6 +383,7 @@ func (w *watch) record(m *nats.Msg) {
 		}
 		o := w.job(p.GetJobProgress().GetJobId())
 		o.progress = append(o.progress, marker)
+		o.attempts = append(o.attempts, p.GetJobProgress().GetDispatch().GetAttempt())
 	case referencescheduler.SubjectResult:
 		o := w.job(p.GetJobResult().GetJobId())
 		o.results = append(o.results, p.GetJobResult())
@@ -386,31 +398,70 @@ func (w *watch) record(m *nats.Msg) {
 // as cmd/cap-reference-submit does. The request mirrors the packet identity,
 // which cap-sdk-python binds its events to. It returns the fresh job id.
 func (s *shim) submit(ctx context.Context, capability string, input []byte) (string, error) {
+	r, err := s.request(ctx, capability, input)
+	if err != nil {
+		return "", err
+	}
+	_, err = s.publish(referencescheduler.SubjectSubmit, &agentv1.BusPacket{Payload: &agentv1.BusPacket_JobRequest{JobRequest: r}})
+	return r.JobId, err
+}
+
+func (s *shim) request(ctx context.Context, capability string, input []byte) (*agentv1.JobRequest, error) {
 	id := "tck-" + rand.Text()
 	ref, err := s.registry.ExternalizeBytes(ctx, resourcekv.ResolverID, input, "application/json", "job-context",
 		time.Now().Add(time.Minute), capsdk.TrustedResourceContext{TenantID: s.cfg.TenantID, JobID: id})
 	if err != nil {
-		return "", fmt.Errorf("externalize input: %w", err)
+		return nil, fmt.Errorf("externalize input: %w", err)
 	}
-	return id, s.publish(referencescheduler.SubjectSubmit, &agentv1.BusPacket{Payload: &agentv1.BusPacket_JobRequest{
-		JobRequest: &agentv1.JobRequest{JobId: id, Topic: s.cfg.Topic, ContextRef: ref, Identity: &agentv1.IdentityBinding{TenantId: s.cfg.TenantID},
-			Meta: &agentv1.JobMetadata{Capability: capability}}}})
+	return &agentv1.JobRequest{JobId: id, Topic: s.cfg.Topic, ContextRef: ref, Identity: &agentv1.IdentityBinding{TenantId: s.cfg.TenantID},
+		Meta: &agentv1.JobMetadata{Capability: capability}}, nil
 }
 
-// publish signs p as the client, with subject as audience, and publishes it.
-func (s *shim) publish(subject string, p *agentv1.BusPacket) error {
+func (s *shim) inject(r *agentv1.JobRequest) ([]byte, error) {
+	return s.publish(referencescheduler.WorkerSubject(s.cfg.WorkerID), &agentv1.BusPacket{Payload: &agentv1.BusPacket_JobRequest{JobRequest: r}})
+}
+
+func (s *shim) dispatch(params map[string]string) (*agentv1.DispatchIdentity, error) {
+	attempt, err := strconv.ParseUint(params["attempt"], 10, 64)
+	if err != nil || attempt == 0 || params["dispatchId"] == "" || params["assignedWorkerId"] == "" {
+		return nil, errors.New("invalid injected dispatch params")
+	}
+	worker := "tck-unknown-" + params["assignedWorkerId"]
+	if params["assignedWorkerId"] == "wrk-1" {
+		worker = s.cfg.WorkerID
+	}
+	return &agentv1.DispatchIdentity{DispatchId: params["dispatchId"], Attempt: attempt, AssignedWorkerId: worker}, nil
+}
+
+func (s *shim) cancelInjected(r *agentv1.JobRequest) error {
+	_, err := s.publish(referencescheduler.SubjectCancel, &agentv1.BusPacket{Payload: &agentv1.BusPacket_JobCancel{
+		JobCancel: &agentv1.JobCancel{JobId: r.JobId, Dispatch: r.Dispatch, RequestedBy: s.cfg.SchedulerID}}})
+	return err
+}
+
+// seal gives each delivery a fresh message id, including exact dispatch redeliveries.
+func (s *shim) seal(subject string, p *agentv1.BusPacket) ([]byte, error) {
+	sender, keyID, key := s.cfg.ClientID, s.cfg.ClientKeyID, s.client
+	if subject == referencescheduler.WorkerSubject(s.cfg.WorkerID) || subject == referencescheduler.SubjectCancel {
+		sender, keyID, key = s.cfg.SchedulerID, s.cfg.SchedulerKeyID, s.scheduler
+	}
 	id := make([]byte, 16)
 	_, _ = rand.Read(id) // never fails since Go 1.24
-	p.TraceId, p.SenderId, p.ProtocolVersion, p.CreatedAt = hex.EncodeToString(id), s.cfg.ClientID, capsdk.DefaultProtocolVersion, timestamppb.Now()
+	p.TraceId, p.SenderId, p.ProtocolVersion, p.CreatedAt = hex.EncodeToString(id), sender, capsdk.DefaultProtocolVersion, timestamppb.Now()
 	p.Identity = &agentv1.IdentityBinding{TenantId: s.cfg.TenantID}
 	p.SignatureMetadata = &agentv1.SignatureMetadata{ProfileVersion: capsdk.ProductionProfileVersion, Algorithm: capsdk.ProductionAlgorithm,
-		MessageId: id, Audience: subject, KeyId: s.cfg.ClientKeyID, ExpiresAt: timestamppb.New(time.Now().Add(2 * time.Minute))}
-	raw, err := capsdk.SignProductionPacket(p, s.client)
+		MessageId: id, Audience: subject, KeyId: keyID, ExpiresAt: timestamppb.New(time.Now().Add(2 * time.Minute))}
+	return capsdk.SignProductionPacket(p, key)
+}
+
+// publish signs as client or scheduler according to the harness-owned subject.
+func (s *shim) publish(subject string, p *agentv1.BusPacket) ([]byte, error) {
+	raw, err := s.seal(subject, p)
 	if err != nil {
-		return fmt.Errorf("sign: %w", err)
+		return nil, fmt.Errorf("sign: %w", err)
 	}
 	if err := s.nc.Publish(subject, raw); err != nil {
-		return fmt.Errorf("publish %s: %w", subject, err)
+		return nil, fmt.Errorf("publish %s: %w", subject, err)
 	}
-	return nil
+	return raw, nil
 }

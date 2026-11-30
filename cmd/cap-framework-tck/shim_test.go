@@ -246,7 +246,7 @@ func (f *fixture) writeFramework(fw string, keys map[string][2]string) error {
 	return writeJSON(f.shims[fw], shimConfig{NATSURL: f.nats.srv.ClientURL(), CAFile: f.pki("ca.pem"), CertFile: f.pki("shim.pem"),
 		KeyFile: f.pki("shim-key.pem"), TenantID: tenant, Topic: "job.tck." + fw, KVBucket: bucket,
 		ClientID: clientID, ClientKeyID: "c1", ClientKeyFile: keys["client"][0], SchedulerID: schedulerID, SchedulerKeyID: "s1",
-		SchedulerKeyFile: keys["signing"][1], WorkerID: "wrk-" + fw, WorkerKeyID: "p-" + fw, WorkerKeyFile: keys[fw][1],
+		SchedulerKeyFile: keys["signing"][0], WorkerID: "wrk-" + fw, WorkerKeyID: "p-" + fw, WorkerKeyFile: keys[fw][1],
 		Python: f.venvs[fw], Distribution: "cap-adapter-" + fw})
 }
 
@@ -372,15 +372,18 @@ func (f *fixture) close(dump bool) {
 	_ = os.RemoveAll(f.dir)
 }
 
-// statuses runs cap-tck over the lifecycle and cancellation suites with the shim
-// as the adapter, logs each JSON report and returns every case's status. cap-tck
-// exits 1 here because the lifecycle suite's injected cases are UNSUPPORTED.
-func (f *fixture) statuses(t *testing.T, fw string) map[string]tck.Status {
+type suiteRun struct{ suite, profile string }
+
+var injectedRuns = []suiteRun{{"core-lifecycle.json", "core"}, {"core-cancellation.json", "core"},
+	{"core-malformed.json", "core"}, {"core-duplicates.json", "cap-production"}, {"core-retries.json", "cap-production"}}
+
+// statuses logs each cap-tck report and returns every case's status.
+func (f *fixture) statuses(t *testing.T, fw string, runs []suiteRun) map[string]tck.Status {
 	t.Helper()
 	got := map[string]tck.Status{}
-	for _, suite := range []string{"core-lifecycle.json", "core-cancellation.json"} {
+	for _, run := range runs {
 		out := filepath.Join(t.TempDir(), "report.json")
-		output, err := exec.Command(f.tckBin, "run", "--suite", filepath.Join(shippedScenarios, suite), "--profile", "core",
+		output, err := exec.Command(f.tckBin, "run", "--suite", filepath.Join(shippedScenarios, run.suite), "--profile", run.profile,
 			"--adapter", "shim="+f.shimBin+"|__shim|--config|"+f.shims[fw], "--json", out).CombinedOutput()
 		var exit *exec.ExitError
 		if err != nil && !errors.As(err, &exit) {
@@ -392,9 +395,9 @@ func (f *fixture) statuses(t *testing.T, fw string) map[string]tck.Status {
 			err = json.Unmarshal(data, &report)
 		}
 		if err != nil {
-			t.Fatalf("%s report: %v\n%s", suite, err, output)
+			t.Fatalf("%s report: %v\n%s", run.suite, err, output)
 		}
-		t.Logf("REPORT %s %s\n%s", fw, suite, data)
+		t.Logf("REPORT %s %s\n%s", fw, run.suite, data)
 		for _, c := range report.Cases {
 			got[c.ID] = c.Status
 		}
@@ -403,13 +406,13 @@ func (f *fixture) statuses(t *testing.T, fw string) map[string]tck.Status {
 }
 
 // TestShim (DoD 1): cap-tck drives each installed adapter through the shim and
-// the scheduler over TLS NATS, and the six scheduler-path cases PASS.
+// the scheduler over TLS NATS, and all 28 worker cases PASS.
 func TestShim(t *testing.T) {
 	f := setup(t)
 	for _, fw := range frameworks {
 		t.Run(fw, func(t *testing.T) {
-			got := f.statuses(t, fw)
-			for id := range schedulerCases {
+			got := f.statuses(t, fw, injectedRuns)
+			for _, id := range workerCases {
 				if got[id] != tck.StatusPass {
 					t.Errorf("%s: %q, want PASS", id, got[id])
 				}
@@ -461,7 +464,7 @@ func TestShimNoAdapter(t *testing.T) {
 	for _, fw := range frameworks {
 		t.Run(fw, func(t *testing.T) {
 			t.Parallel()
-			got := f.statuses(t, fw)
+			got := f.statuses(t, fw, injectedRuns[:2])
 			for id := range schedulerCases {
 				if got[id] == tck.StatusPass || got[id] == "" {
 					t.Errorf("%s: %q without an adapter", id, got[id])

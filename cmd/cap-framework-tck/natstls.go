@@ -53,7 +53,7 @@ func startTLSNATS(ctx context.Context, runDir string) (_ *tlsNATS, err error) {
 		return nil, err
 	}
 	srv, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,
-		JetStream: true, StoreDir: filepath.Join(dir, "store"), TLS: true, TLSVerify: true, TLSConfig: tc, TLSTimeout: 1})
+		JetStream: true, StoreDir: filepath.Join(dir, "store"), TLS: true, TLSVerify: true, TLSConfig: tc, TLSTimeout: 1, MaxPayload: 2 << 20})
 	if err != nil {
 		return nil, err
 	}

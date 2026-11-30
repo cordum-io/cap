@@ -213,7 +213,7 @@ func TestSubmitE2E(t *testing.T) {
 			var got summary
 			if tc.status != "" {
 				if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
-					t.Fatalf("summary %q: %v", stdout.String(), err)
+					t.Fatalf("exit %d summary %q: %v; stderr %q", code, stdout.String(), err, stderr.String())
 				}
 			}
 			if code != tc.code || got.Status != tc.status || (tc.status != "" && got.JobID != "job-"+tc.name) {
@@ -384,7 +384,7 @@ func (f *e2e) answer(m *nats.Msg, token string) {
 		}
 		r.ResultRef, _ = f.registry.ExternalizeBytes(context.Background(), resourcekv.ResolverID, f.input, "application/json", "job-result", time.Now().Add(time.Minute), trusted)
 	}
-	f.publish(referencescheduler.SubjectResult, "worker-1", "w1", f.workerSign, token, d.Identity, r)
+	f.publish(referencescheduler.SubjectResult, "worker-1", "w1", f.workerSign, token, req.GetIdentity(), r)
 }
 
 // publish signs a JobResult packet as sender and publishes it on subject.

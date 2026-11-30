@@ -1,12 +1,14 @@
 """Direct-subscription admission precedes handler-slot backpressure."""
 
 import asyncio
+import hashlib
 from types import SimpleNamespace
 from unittest.mock import call, patch
 
 import pytest
 
 from cap.production_events import seal_production_event
+from cap.dispatch_fence import FenceDecision
 from test_dispatch_fence import Harness, TOPIC, dropped
 
 
@@ -55,7 +57,8 @@ def test_future_attempt_drops_at_receipt(production, caplog):
         await deliver(h, message(h, 3, "next"))
         await drained(h)
         assert (h.calls, len(h.results())) == (2, 2)
-        assert [r.job_result.dispatch.attempt for r in h.results()] == [2, 3]
+        if production:  # Only production results carry bound dispatch authority.
+            assert [r.job_result.dispatch.attempt for r in h.results()] == [2, 3]
     asyncio.run(run())
 
 
@@ -159,4 +162,35 @@ def test_receipt_exception_is_logged_without_escaping(caplog):
         assert record.getMessage() == "agent cleanup stage failed"
         assert record.exception_type == "RuntimeError"
         assert "secret" not in caplog.text
+    asyncio.run(run())
+
+
+def test_late_done_callback_cannot_finish_a_replacement_claim():
+    async def run():
+        h = await setup(block=True)
+        packet = h.request()
+        dispatch = ("d1", 1, h.agent._sender_id)
+        digest = hashlib.sha256(packet.job_request.SerializeToString(deterministic=True)).digest()
+        fence = h.agent._dispatch_fence
+        finished = h.agent._handler_finished
+        claims = []
+
+        def reclaim(task):
+            finished(task)
+            # This callback precedes the receipt callback. Model an identical
+            # redelivery claiming the interrupted attempt before the latter runs.
+            claims.append(fence.admit("job-1", dispatch, digest, h.agent._sender_id))
+
+        with patch.object(h.agent, "_handler_finished", side_effect=reclaim):
+            await deliver(h, message(h))
+        await asyncio.wait_for(h.started.wait(), 2)
+        task, = h.agent._handler_tasks
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+        assert claims == [(FenceDecision.RUN, "new dispatch", None)]
+        assert fence.admit("job-1", dispatch, digest, h.agent._sender_id) == (
+            FenceDecision.DROP, "in flight", None)
+        assert (h.calls, len(h.results())) == (1, 0)
+        fence.finish("job-1", dispatch)
     asyncio.run(run())

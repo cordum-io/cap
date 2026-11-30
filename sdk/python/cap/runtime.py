@@ -797,10 +797,7 @@ class Agent:
         if self._sender_id:
             subject = f"worker.{self._sender_id}.jobs"
 
-            async def on_direct(message: Any) -> None:
-                await self._dispatch_handler(lambda: self._on_direct_msg(message))
-
-            handle = await self._nc.subscribe(subject, cb=on_direct)
+            handle = await self._nc.subscribe(subject, cb=self._dispatch_direct_msg)
             self._remember_subscription(handle)
         handle = await self._nc.subscribe(SUBJECT_CANCEL, cb=self._on_cancel)
         self._remember_subscription(handle)
@@ -879,9 +876,9 @@ class Agent:
 
     async def _dispatch_handler(
         self, factory: Callable[[], Coroutine[Any, Any, None]]
-    ) -> None:
+    ) -> Optional[asyncio.Task[None]]:
         if self._dispatch_closed:
-            return
+            return None
         waiter = asyncio.current_task()
         if waiter is not None:
             self._dispatch_waiters.add(waiter)
@@ -897,6 +894,7 @@ class Agent:
             self._handler_tasks.add(task)
             task.add_done_callback(self._handler_finished)
             acquired = False
+            return task
         except BaseException:
             if acquired:
                 self._handler_slots.release()
@@ -1349,17 +1347,62 @@ class Agent:
 
     async def _on_direct_msg(self, msg: Any) -> None:
         """Route a direct worker message to the correct handler by topic."""
+        admitted = await self._admit_direct_msg(msg)
+        if admitted is not None:
+            spec, packet, authority, dispatch = admitted
+            await self._run_msg(msg, spec, packet, authority, dispatch, direct=True)
+
+    async def _admit_direct_msg(
+        self, msg: object,
+    ) -> Optional[Tuple[HandlerSpec, buspacket_pb2.BusPacket,
+                        Optional[ProductionEventAuthority], Optional[Dispatch]]]:
         packet, duplicate = self._admit_request_packet(
-            msg.data, getattr(msg, "subject", None)
+            getattr(msg, "data", b""), getattr(msg, "subject", None)
         )
         if packet is None:
-            return
+            return None
         topic = packet.job_request.topic if packet.job_request else ""
         spec = self._handlers.get(topic)
         if spec is None:
             self._logger.warning("no handler for topic %s on direct subject", topic)
+            return None
+        admitted = await self._admit_msg(msg, packet, duplicate)
+        return (spec, *admitted) if admitted is not None else None
+
+    async def _dispatch_direct_msg(self, msg: object) -> None:
+        try:
+            admitted = await self._admit_direct_msg(msg)
+        except Exception as exc:
+            self._safe_cleanup_log("job admission", exc)
             return
-        await self._on_msg(msg, spec, packet, duplicate)
+        if admitted is None:
+            return
+        spec, packet, authority, dispatch = admitted
+        job_id, started = packet.job_request.job_id, False
+
+        def finish_unstarted(_task: Optional[asyncio.Task[None]] = None) -> None:
+            if not started and dispatch is not None:
+                self._dispatch_fence.finish(job_id, dispatch)
+
+        async def run() -> None:
+            nonlocal started
+            started = True
+            if not self._trust_admitting:
+                if dispatch is not None:
+                    self._dispatch_fence.finish(job_id, dispatch)
+                return
+            await self._run_msg(msg, spec, packet, authority, dispatch, direct=True)
+
+        task = None
+        try:
+            task = await self._dispatch_handler(run)
+            if task is not None:
+                # The run half owns finish once started. A late callback must
+                # not finish an identical dispatch admitted by a later delivery.
+                task.add_done_callback(finish_unstarted)
+        finally:
+            if task is None:
+                finish_unstarted()
 
     async def _on_msg(
         self,
@@ -1368,18 +1411,26 @@ class Agent:
         packet: Optional[buspacket_pb2.BusPacket] = None,
         duplicate: bool = False,
     ) -> None:
-        # Only _on_direct_msg passes a decoded packet.
         direct = packet is not None
+        admitted = await self._admit_msg(msg, packet, duplicate)
+        if admitted is not None:
+            await self._run_msg(msg, spec, *admitted, direct=direct)
+
+    async def _admit_msg(
+        self, msg: object, packet: Optional[buspacket_pb2.BusPacket] = None,
+        duplicate: bool = False,
+    ) -> Optional[Tuple[buspacket_pb2.BusPacket, Optional[ProductionEventAuthority],
+                        Optional[Dispatch]]]:
         if packet is None:
             packet, duplicate = self._admit_request_packet(
-                msg.data, getattr(msg, "subject", None)
+                getattr(msg, "data", b""), getattr(msg, "subject", None)
             )
         if packet is None:
-            return
+            return None
 
         req = packet.job_request
         if not req.job_id:
-            return
+            return None
         authority = (
             freeze_production_authority(req) if self._production_enabled() else None
         )
@@ -1393,12 +1444,21 @@ class Agent:
             )
             if decision == FenceDecision.REPLAY and recorded is not None:
                 await self._replay_result(packet, authority, recorded)
-                return
+                return None
             if decision != FenceDecision.RUN and not duplicate:
                 self._logger.warning("dispatch dropped: %s job_id=%s", reason, _bounded_log_field(job_id))
-                return
+                return None
         if duplicate:
-            return
+            return None
+        return packet, authority, dispatch_snapshot
+
+    async def _run_msg(
+        self, msg: object, spec: HandlerSpec, packet: buspacket_pb2.BusPacket,
+        authority: Optional[ProductionEventAuthority], dispatch_snapshot: Optional[Dispatch],
+        *, direct: bool,
+    ) -> None:
+        req = packet.job_request
+        job_id = req.job_id
         events = _JobEvents(
             lambda marker: self._publish_progress(packet, marker, authority),
             (lambda name, media, content: self._externalize_artifact(req, authority, name, media, content))

@@ -36,6 +36,8 @@ func (s *shim) driveInjected(ctx context.Context, id string, params map[string]s
 	switch {
 	case strings.HasPrefix(id, "lifecycle/"), strings.HasPrefix(id, "duplicates/"):
 		why, err = s.duplicates(ctx, w, r, strings.HasPrefix(id, "lifecycle/"), params)
+	case strings.HasPrefix(id, "retries/"):
+		why, err = s.retries(ctx, w, r, params)
 	default:
 		err = errors.New("injected case not implemented")
 	}
@@ -73,16 +75,97 @@ func (s *shim) duplicates(ctx context.Context, w *watch, r *agentv1.JobRequest, 
 	if _, err := s.barrier(ctx, w); err != nil {
 		return "", err
 	}
+	return judgeDuplicates(o, terminalGuard, deliveries, params["expect"]), nil
+}
+
+func judgeDuplicates(o *observed, terminalGuard bool, deliveries int, expect string) string {
 	if !slices.Equal(o.progress, []string{invoked}) || o.results[0].GetStatus() != agentv1.JobStatus_JOB_STATUS_SUCCEEDED {
-		return "expected one invocation and a successful result", nil
+		return "expected one invocation and a successful result"
 	}
-	if !terminalGuard && params["expect"] != "one-side-effect" && len(o.results) != deliveries {
-		return fmt.Sprintf("want %d results, got %d", deliveries, len(o.results)), nil
+	if !terminalGuard && expect != "one-side-effect" && len(o.results) != deliveries {
+		return fmt.Sprintf("want %d results, got %d", deliveries, len(o.results))
 	}
 	for _, result := range o.results {
 		if !proto.Equal(result, o.results[0]) {
-			return "result differs from the recorded success", nil
+			return "result differs from the recorded success"
 		}
 	}
-	return "", nil
+	return ""
+}
+
+func (s *shim) retries(ctx context.Context, w *watch, r *agentv1.JobRequest, params map[string]string) (string, error) {
+	active, err := strconv.ParseUint(params["activeAttempt"], 10, 64)
+	if err != nil || active == 0 {
+		return "", errors.New("invalid activeAttempt")
+	}
+	hold := proto.Clone(r).(*agentv1.JobRequest)
+	hold.Dispatch.Attempt, hold.Dispatch.AssignedWorkerId = active, s.cfg.WorkerID
+	hold.Meta.Capability, hold.Budget = "tck-wait-for-cancel", &agentv1.Budget{DeadlineMs: 5000}
+	o := w.job(r.JobId)
+	if _, err := s.inject(hold); err != nil {
+		return "", err
+	}
+	if err := w.until(ctx, "active invocation", func() bool { return slices.Contains(o.progress, invoked) }); err != nil {
+		return "", err
+	}
+	// Nothing else is queued on the direct subject. Do not release the held
+	// attempt with a cleanup cancel: that can overtake this dispatch.
+	switch params["event"] {
+	case "dispatch":
+		_, err = s.inject(r)
+	case "cancel":
+		err = s.cancelInjected(r)
+	default:
+		err = errors.New("invalid retry event")
+	}
+	if err != nil {
+		return "", err
+	}
+	var ended *agentv1.JobResult
+	if err := w.until(ctx, "active attempt result", func() bool {
+		for _, result := range o.results {
+			if result.GetDispatch().GetAttempt() == active {
+				ended = result
+				return true
+			}
+		}
+		return false
+	}); err != nil {
+		return "", err
+	}
+	if _, err := s.barrier(ctx, w); err != nil {
+		return "", err
+	}
+	return judgeRetry(o, ended, r.Dispatch.Attempt, params), nil
+}
+
+func judgeRetry(o *observed, active *agentv1.JobResult, attempt uint64, params map[string]string) string {
+	if params["event"] == "cancel" {
+		if params["expect"] == "cancel" && active.GetStatus() == agentv1.JobStatus_JOB_STATUS_CANCELLED {
+			return ""
+		}
+		if params["expect"] == "reject" && active.GetStatus() == agentv1.JobStatus_JOB_STATUS_FAILED &&
+			active.GetErrorCodeEnum() == agentv1.ErrorCode_ERROR_CODE_JOB_TIMEOUT {
+			return ""
+		}
+		return "cancel outcome did not match the active attempt"
+	}
+	markers, invocations, results := 0, 0, 0
+	for i, a := range o.attempts {
+		if a == attempt {
+			markers++
+			if o.progress[i] == invoked {
+				invocations++
+			}
+		}
+	}
+	for _, result := range o.results {
+		if result.GetDispatch().GetAttempt() == attempt {
+			results++
+		}
+	}
+	if params["expect"] == "invoke" && invocations == 1 || params["expect"] == "reject" && markers == 0 && results == 0 {
+		return ""
+	}
+	return fmt.Sprintf("attempt %d: %d invocations, %d progress, %d results", attempt, invocations, markers, results)
 }

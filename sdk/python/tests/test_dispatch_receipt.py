@@ -35,6 +35,7 @@ async def deliver(h, msg):
 
 
 async def drained(h):
+    await asyncio.sleep(0)  # Let already-done tasks' bookkeeping callbacks run.
     await asyncio.wait_for(h.agent._await_handlers(None), 2)
 
 
